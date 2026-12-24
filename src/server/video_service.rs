@@ -64,6 +64,8 @@ use std::{
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+mod static_refresh;
+
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
 #[cfg(windows)]
@@ -697,6 +699,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!(e);
         }
     }
+    #[cfg(windows)]
+    if vs.source.is_monitor() {
+        announce_privacy_mode_display(&sp, display_idx, &c)?;
+    }
     VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
     VIDEO_QOS
         .lock()
@@ -731,6 +737,16 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut encoder_warmed_up = false;
     let capture_width = c.width;
     let capture_height = c.height;
+    let mut static_refresh = static_refresh::StaticRefresh::new(
+        vs.source,
+        codec_format,
+        &encoder_cfg,
+        &sp,
+        &recorder,
+        display_idx,
+        capture_width,
+        capture_height,
+    );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
 
     while sp.ok() {
@@ -855,7 +871,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    let send_conn_ids = handle_one_frame(
+                    static_refresh.on_frame(&frame);
+                    let result = handle_one_frame(
                         display_idx,
                         &sp,
                         frame,
@@ -868,7 +885,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
-                    frame_controller.set_send(now, send_conn_ids);
+                    static_refresh.on_frame_encoded(&result);
+                    frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
                 }
                 #[cfg(windows)]
@@ -932,11 +950,22 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                        )?;
+                        )?
+                        .send_conn_ids;
+                        static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
                     }
                 }
+                static_refresh.try_encode(
+                    &yuv,
+                    spf,
+                    quality,
+                    now,
+                    ms,
+                    &mut encoder,
+                    &mut frame_controller,
+                )?;
             }
             Err(err) => {
                 #[cfg(windows)]
@@ -1226,6 +1255,11 @@ fn check_privacy_mode_changed(
     display_idx: usize,
     ci: &CapturerInfo,
 ) -> ResultType<()> {
+    // Linux privacy mode leaves capture as it is, and the Wayland and DRM capturers do not
+    // record the owner, so a check would restart them on every tick.
+    if cfg!(target_os = "linux") {
+        return Ok(());
+    }
     let privacy_mode_id_2 = get_privacy_mode_conn_id().unwrap_or(INVALID_PRIVACY_MODE_CONN_ID);
     if ci.privacy_mode_id != privacy_mode_id_2 {
         if privacy_mode_id_2 != INVALID_PRIVACY_MODE_CONN_ID {
@@ -1240,6 +1274,33 @@ fn check_privacy_mode_changed(
         bail!("SWITCH");
     }
     Ok(())
+}
+
+// Privacy mode 2 can switch to the virtual display between two runs of this service: one run
+// exits before the switch, the next starts on the new display with the new privacy id, and no
+// check sees a change. Announce the display whenever capture starts in privacy mode 2.
+#[cfg(windows)]
+fn announce_privacy_mode_display(
+    sp: &GenericService,
+    display_idx: usize,
+    ci: &CapturerInfo,
+) -> ResultType<()> {
+    if ci.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        || !is_current_privacy_mode_impl(crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY)
+    {
+        return Ok(());
+    }
+    crate::display_service::check_displays_changed().ok();
+    let display = display_service::get_display_info(ci.current);
+    let Some(msg_out) = make_display_changed_msg(display_idx, display, VideoSource::Monitor) else {
+        return Ok(());
+    };
+    let msg_out = Arc::new(msg_out);
+    sp.send_shared(msg_out.clone());
+    sp.snapshot(move |sps| {
+        sps.send_shared(msg_out.clone());
+        Ok(())
+    })
 }
 
 #[inline]
@@ -1261,7 +1322,7 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
-) -> ResultType<HashSet<i32>> {
+) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
@@ -1272,6 +1333,7 @@ fn handle_one_frame(
     })?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
+    let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
@@ -1289,6 +1351,7 @@ fn handle_one_frame(
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {
+            vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
             if !cfg!(target_os = "android") {
@@ -1319,7 +1382,10 @@ fn handle_one_frame(
             }
         }
     }
-    Ok(send_conn_ids)
+    Ok(static_refresh::FrameEncodeResult {
+        send_conn_ids,
+        vpx_no_output,
+    })
 }
 
 #[inline]
@@ -1489,6 +1555,29 @@ fn get_rgba_from_pixelbuf<'a>(pixbuf: &scrap::PixelBuffer<'a>) -> ResultType<Vec
         bail!("Invalid pixel buf stride.")
     };
 
+    if pixbuf.pixfmt() == scrap::Pixfmt::RGB565LE {
+        let data = pixbuf.data();
+        if *s == 0 || w > s / 2 || h > data.len() / s {
+            bail!("Invalid RGB565LE pixel buffer.");
+        }
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for row in data.chunks_exact(*s).take(h) {
+            for bytes in row.chunks_exact(2).take(w) {
+                let pixel = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let r = (pixel >> 11) as u8;
+                let g = ((pixel >> 5) & 0x3f) as u8;
+                let b = (pixel & 0x1f) as u8;
+                rgba.extend_from_slice(&[
+                    (r << 3) | (r >> 2),
+                    (g << 2) | (g >> 4),
+                    (b << 3) | (b >> 2),
+                    255,
+                ]);
+            }
+        }
+        return Ok(rgba);
+    }
+
     if *s == w * 4 {
         let mut rgba = vec![];
         scrap::convert(pixbuf, scrap::Pixfmt::RGBA, &mut rgba)?;
@@ -1546,6 +1635,17 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::refresh_allowed;
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn get_rgba_from_rgb565le() {
+        let data = [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0x10, 0x84];
+        let buf = scrap::PixelBuffer::new(&data, scrap::Pixfmt::RGB565LE, 2, 2);
+        assert_eq!(
+            super::get_rgba_from_pixelbuf(&buf).unwrap(),
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 132, 130, 132, 255]
+        );
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
