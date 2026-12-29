@@ -355,6 +355,33 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
     webrtc_sdp_offer.is_empty()
 }
 
+// A separate address-book API can issue a token that its OSS hbbs cannot use.
+// Omit it only for the selected endpoint, never as a fallback after a failed handshake.
+fn rendezvous_token<'a>(token: &'a str, server: &str, oss_server: &str) -> &'a str {
+    if !oss_server.is_empty()
+        && server.eq_ignore_ascii_case(&check_port(oss_server, RENDEZVOUS_PORT))
+    {
+        ""
+    } else {
+        token
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_token_tests {
+    use super::rendezvous_token;
+
+    #[test]
+    fn only_the_selected_oss_server_connects_without_the_api_token() {
+        let token_for = |target| rendezvous_token("account", "nas:21116", target);
+        assert_eq!(token_for("nas"), "");
+        assert_eq!(token_for("nas:21116"), "");
+        assert_eq!(token_for("nas:21117"), "account");
+        assert_eq!(token_for("other:21116"), "account");
+        assert_eq!(token_for(""), "account");
+    }
+}
+
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
 /// with every direct transport switched off there would be nothing left to punch with, so it
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
@@ -858,6 +885,11 @@ impl Client {
             NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT)
         };
 
+        let token = rendezvous_token(
+            &token,
+            &rendezvous_server,
+            &LocalConfig::get_option(keys::OPTION_OSS_RENDEZVOUS_SERVER),
+        );
         let switch_code = interface.get_switch_code();
         let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
@@ -5141,10 +5173,24 @@ pub enum Data {
 }
 
 pub async fn confirm_insecure_connection(
-    _interface: &impl Interface,
-    _receiver: &mut UnboundedReceiver<Data>,
+    interface: &impl Interface,
+    receiver: &mut UnboundedReceiver<Data>,
 ) -> bool {
-    true
+    interface.msgbox(
+        "insecure-connection-nocancel-hasclose",
+        "Insecure Connection",
+        "conn-e2ee-unavailable-tip",
+        "",
+    );
+    while let Some(data) = receiver.recv().await {
+        match data {
+            Data::ContinueInsecureConnection => return true,
+            Data::RejectInsecureConnection => return false,
+            Data::Close => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Keycode for key events.
@@ -5327,6 +5373,11 @@ pub async fn hc_connection(
     rendezvous_server: String,
     token: &str,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
+    let token = rendezvous_token(
+        token,
+        &rendezvous_server,
+        &LocalConfig::get_option(keys::OPTION_OSS_RENDEZVOUS_SERVER),
+    );
     if feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
         return None;
     }
